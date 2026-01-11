@@ -208,16 +208,28 @@ contract VaultV2 is IVaultV2 {
     mapping(address account => bool) public isAllocator;
 
     /* TOKEN STORAGE */
-
+    //@note
+    //Intension
+    //  Share is considered as fungible token
+    //{
     string public name;
     string public symbol;
     uint256 public totalSupply;
     mapping(address account => uint256) public balanceOf;
     mapping(address owner => mapping(address spender => uint256)) public allowance;
     mapping(address account => uint256) public nonces;
+    //}
 
     /* INTEREST STORAGE */
-
+    //@note
+    //Intension
+    //  firstTotalAssets: first interest accrual of the transaction
+    //      transient
+    //  _totalAssets: total deposited asset by lenders
+    //  maxRate
+    //      scaled by WAD
+    //Follow-up
+    //  firstTotalAssets?
     uint256 public transient firstTotalAssets;
     uint128 public _totalAssets;
     uint64 public lastUpdate;
@@ -422,11 +434,16 @@ contract VaultV2 is IVaultV2 {
     }
 
     function addAdapter(address account) external {
+        //@note
+        //Intension
+        //  Skip now (and all relevent function) because it highly depend on curator
+
         timelocked();
         require(
             adapterRegistry == address(0) || IAdapterRegistry(adapterRegistry).isInRegistry(account),
             ErrorsLib.NotInAdapterRegistry()
         );
+
         if (!isAdapter[account]) {
             adapters.push(account);
             isAdapter[account] = true;
@@ -436,6 +453,7 @@ contract VaultV2 is IVaultV2 {
 
     function removeAdapter(address account) external {
         timelocked();
+        
         if (isAdapter[account]) {
             for (uint256 i = 0; i < adapters.length; i++) {
                 if (adapters[i] == account) {
@@ -575,13 +593,29 @@ contract VaultV2 is IVaultV2 {
     }
 
     function allocateInternal(address adapter, bytes memory data, uint256 assets) internal {
+        //@note
+        //Intension
+        //  1) Validation
+        //      adapter: allowed adapter
+        //      data, assets: adapter's responsibility
+        //  2) Accrue interest
+        //  3) Transfer assets to adapter
+        //  4) Call allocate on adapter
+        //  5) Update caps
+
+        //1
         require(isAdapter[adapter], ErrorsLib.NotAdapter());
 
+        //2
         accrueInterest();
 
+        //3
         SafeERC20Lib.safeTransfer(asset, adapter, assets);
+        
+        //4
         (bytes32[] memory ids, int256 change) = IAdapter(adapter).allocate(data, assets, msg.sig, msg.sender);
 
+        //5 {
         for (uint256 i; i < ids.length; i++) {
             Caps storage _caps = caps[ids[i]];
             _caps.allocation = (int256(_caps.allocation) + change).toUint256();
@@ -593,6 +627,8 @@ contract VaultV2 is IVaultV2 {
                 ErrorsLib.RelativeCapExceeded()
             );
         }
+        //}
+
         emit EventsLib.Allocate(msg.sender, adapter, assets, ids, change);
     }
 
@@ -605,16 +641,32 @@ contract VaultV2 is IVaultV2 {
         internal
         returns (bytes32[] memory)
     {
+        //@note
+        //Intension
+        //  1) Validation
+        //      adapter: allowed adapter
+        //      data, assets: adapter's responsibility
+        //  2) Call deallocate on adapter
+        //  3) Update caps
+        //  4) Transfer assets from adapter to vault
+        //Follow-up
+        //  3) Validate `_caps.allocation > 0` instead of `int256(_caps.allocation) + change > 0`?
+
+        //1
         require(isAdapter[adapter], ErrorsLib.NotAdapter());
 
+        //2
         (bytes32[] memory ids, int256 change) = IAdapter(adapter).deallocate(data, assets, msg.sig, msg.sender);
 
+        //3 {
         for (uint256 i; i < ids.length; i++) {
             Caps storage _caps = caps[ids[i]];
             require(_caps.allocation > 0, ErrorsLib.ZeroAllocation());
             _caps.allocation = (int256(_caps.allocation) + change).toUint256();
         }
-
+        //}
+        
+        //4
         SafeERC20Lib.safeTransferFrom(asset, adapter, address(this), assets);
         emit EventsLib.Deallocate(msg.sender, adapter, assets, ids, change);
         return ids;
@@ -642,12 +694,33 @@ contract VaultV2 is IVaultV2 {
     /* EXCHANGE RATE FUNCTIONS */
 
     function accrueInterest() public {
+        //@note
+        //Intension
+        //  1) preview
+        //  2) update _totalAssets
+        //  3) update firstTotalAssets
+        //  4) mint fee share
+        //  5) udpate lastUpdate
+        //Follow-up
+        //  Why don't just use lastUpdate to skip accrue if needed?
+
+        //1 {
         (uint256 newTotalAssets, uint256 performanceFeeShares, uint256 managementFeeShares) = accrueInterestView();
         emit EventsLib.AccrueInterest(_totalAssets, newTotalAssets, performanceFeeShares, managementFeeShares);
+        //}
+
+        //2
         _totalAssets = newTotalAssets.toUint128();
+
+        //3
         if (firstTotalAssets == 0) firstTotalAssets = newTotalAssets;
+
+        //4 {
         if (performanceFeeShares != 0) createShares(performanceFeeRecipient, performanceFeeShares);
         if (managementFeeShares != 0) createShares(managementFeeRecipient, managementFeeShares);
+        //}
+
+        //5
         lastUpdate = uint64(block.timestamp);
     }
 
@@ -658,16 +731,44 @@ contract VaultV2 is IVaultV2 {
     /// @dev The performance fee is taken on the "distributed interest" (which differs from the "real interest" because
     /// of the max rate).
     function accrueInterestView() public view returns (uint256, uint256, uint256) {
+        //@note
+        //Intension
+        //  1) firstTotalAssets != 0 -> keep _totalAssets, no fee
+        //      Just accrue fee 1 time / tx
+        //  2) Calculate elapsed
+        //  3) realAssets = balance of vault + realAssets() of all adapter
+        //  4) maxTotalAssets = _totalAssets * (1 + elapsed * maxRate / WAD)
+        //  5) interest = min(realAssets, maxTotalAssets) - _totalAssets
+        //      - if: maxTotalAssets - _totalAssets => maxRate
+        //      - if: realAssets - _totalAssets => < maxRate
+        //  6) fee: performanceFeeAssets + managementFeeAssets
+        //      -> fee is represented by share
+        //Follow-up
+        //  3) Donation is considered as interest?
+        //  5) When maxRate?
+
+        //1
         if (firstTotalAssets != 0) return (_totalAssets, 0, 0);
+        
+        //2
         uint256 elapsed = block.timestamp - lastUpdate;
+
+        //3 {
         uint256 realAssets = IERC20(asset).balanceOf(address(this));
         for (uint256 i = 0; i < adapters.length; i++) {
             realAssets += IAdapter(adapters[i]).realAssets();
         }
+        //}
+
+        //4
         uint256 maxTotalAssets = _totalAssets + (_totalAssets * elapsed).mulDivDown(maxRate, WAD);
+
+        //5 {
         uint256 newTotalAssets = MathLib.min(realAssets, maxTotalAssets);
         uint256 interest = newTotalAssets.zeroFloorSub(_totalAssets);
-
+        //}
+        
+        //6 {
         // The performance fee assets may be rounded down to 0 if interest * fee < WAD.
         uint256 performanceFeeAssets = interest > 0 && performanceFee > 0 && canReceiveShares(performanceFeeRecipient)
             ? interest.mulDivDown(performanceFee, WAD)
@@ -684,6 +785,7 @@ contract VaultV2 is IVaultV2 {
             performanceFeeAssets.mulDivDown(totalSupply + virtualShares, newTotalAssetsWithoutFees + 1);
         uint256 managementFeeShares =
             managementFeeAssets.mulDivDown(totalSupply + virtualShares, newTotalAssetsWithoutFees + 1);
+        //}
 
         return (newTotalAssets, performanceFeeShares, managementFeeShares);
     }
@@ -770,14 +872,38 @@ contract VaultV2 is IVaultV2 {
 
     /// @dev Internal function for deposit and mint.
     function enter(uint256 assets, uint256 shares, address onBehalf) internal {
+        //@note
+        //Intension
+        //  1) Validation
+        //      assets: no validation
+        //      shares: no validation
+        //      onBehalf: != address(0) and agree to receive
+        //      msg.sender: != address(0) and agree to send
+        //  2) sender send asset to vault
+        //  3) onBehalf receive share
+        //      Mint share
+        //      Update _totalAssets
+        //  4) 
+        //Follow-up
+        //  4?
+        //Assumption
+        //  Anyone can mint share to other
+
+        // 1 {
         require(canReceiveShares(onBehalf), ErrorsLib.CannotReceiveShares());
         require(canSendAssets(msg.sender), ErrorsLib.CannotSendAssets());
+        //}
 
+        //2
         SafeERC20Lib.safeTransferFrom(asset, msg.sender, address(this), assets);
+        
+        //3 {
         createShares(onBehalf, shares);
         _totalAssets += assets.toUint128();
         emit EventsLib.Deposit(msg.sender, onBehalf, assets, shares);
+        //}
 
+        //4
         if (liquidityAdapter != address(0)) allocateInternal(liquidityAdapter, liquidityData, assets);
     }
 
@@ -799,23 +925,44 @@ contract VaultV2 is IVaultV2 {
 
     /// @dev Internal function for withdraw and redeem.
     function exit(uint256 assets, uint256 shares, address receiver, address onBehalf) internal {
+        //@note
+        //Intension
+        //  1) Validation
+        //      assets: no validation
+        //      shares: no validation
+        //      onBehalf: != address(0) and agree to send 
+        //      receiver: != address(0) and agree to receive
+        //      msg.sender is validated in 3) (revert if insufficient allowance)
+        //  2) deallocate if insufficient idle asset in vault
+        //  3) Update allowance if msg.sender != onBehalf (~transferFrom())
+        //  4) Update share of onBehalf and _totalAssets
+        //      Transfer asset to receiver
+        
+        //1 {
         require(canSendShares(onBehalf), ErrorsLib.CannotSendShares());
         require(canReceiveAssets(receiver), ErrorsLib.CannotReceiveAssets());
+        //}
 
+        //2 {
         uint256 idleAssets = IERC20(asset).balanceOf(address(this));
         if (assets > idleAssets && liquidityAdapter != address(0)) {
             deallocateInternal(liquidityAdapter, liquidityData, assets - idleAssets);
         }
+        //}
 
+        //3 {
         if (msg.sender != onBehalf) {
             uint256 _allowance = allowance[onBehalf][msg.sender];
             if (_allowance != type(uint256).max) allowance[onBehalf][msg.sender] = _allowance - shares;
         }
+        //}
 
+        //4 {
         deleteShares(onBehalf, shares);
         _totalAssets -= assets.toUint128();
         SafeERC20Lib.safeTransfer(asset, receiver, assets);
         emit EventsLib.Withdraw(msg.sender, receiver, onBehalf, assets, shares);
+        //}
     }
 
     /// @dev Returns shares withdrawn as penalty.
@@ -916,10 +1063,16 @@ contract VaultV2 is IVaultV2 {
     /* PERMISSIONED TOKEN FUNCTIONS */
 
     function canReceiveShares(address account) public view returns (bool) {
+        //@note
+        //Assumption
+        //  ReceiveSharesGate.canReceiveShares() don't revert
         return receiveSharesGate == address(0) || IReceiveSharesGate(receiveSharesGate).canReceiveShares(account);
     }
 
     function canSendShares(address account) public view returns (bool) {
+        //@note
+        //Assumption
+        //  SendSharesGate.canReceiveShares() don't revert
         return sendSharesGate == address(0) || ISendSharesGate(sendSharesGate).canSendShares(account);
     }
 
